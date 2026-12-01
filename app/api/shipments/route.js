@@ -32,6 +32,11 @@ export async function GET(request) {
       attention: docs.filter((d) =>
         ["UNDELIVERED", "RTO", "CANCELLED", "NOT_FOUND"].includes(d.statusCategory)
       ).length,
+      failed: docs.filter(
+        (d) =>
+          ["NOT_FOUND", "PENDING", "UNDELIVERED"].includes(d.statusCategory) ||
+          d.lastAttemptFailed
+      ).length,
       pending: docs.filter((d) => !d.statusCategory || d.statusCategory === "PENDING").length,
       lastAgentRun: lastLog[0] || null,
       lastUpload: lastBatch[0] || null,

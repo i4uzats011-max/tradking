@@ -36,7 +36,7 @@ const STATUS_BADGES = {
   PENDING: "bg-slate-100 text-slate-700 border-slate-200",
 };
 
-function formatDate(val) {
+function formatDate(val, withSeconds = false) {
   if (!val) return "—";
   const d = new Date(val);
   if (Number.isNaN(d.getTime())) return String(val);
@@ -46,6 +46,7 @@ function formatDate(val) {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    ...(withSeconds ? { second: "2-digit" } : {}),
   });
 }
 
@@ -107,18 +108,24 @@ export default function HomePage() {
       const res = await fetch("/api/shipments", { cache: "no-store" });
       if (res.status === 401) {
         setUser(null);
-        return;
+        return [];
       }
       const data = await res.json();
       if (data.ok) {
-        setShipments(data.shipments || []);
+        const list = data.shipments || [];
+        setShipments(list);
         setSummary(data.summary || null);
+        setSelectedShipment((prev) =>
+          prev ? list.find((item) => item.trackingId === prev.trackingId) || prev : null
+        );
+        return list;
       }
     } catch (err) {
       showToast(err.message || "Failed to load shipments", "error");
     } finally {
       setLoading(false);
     }
+    return [];
   }, [showToast]);
 
   useEffect(() => {
@@ -207,13 +214,18 @@ export default function HomePage() {
     }
   }
 
-  async function handleSync(forceAll = false, trackingIds = null) {
+  async function handleSync(forceAll = false, trackingIds = null, onlyFailed = false) {
     setSyncing(true);
     try {
       const res = await fetch("/api/track", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ forceAll, trackingIds }),
+        body: JSON.stringify({
+          forceAll,
+          trackingIds,
+          onlyFailed,
+          reinitiate: Boolean(onlyFailed || trackingIds),
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -221,8 +233,9 @@ export default function HomePage() {
         return;
       }
       const s = data.summary || {};
+      const extra = s.note ? ` (${s.note})` : s.failed ? ` · ${s.failed} not found` : "";
       showToast(
-        `Checked ${s.checked || 0} shipment(s) — ${s.updated || 0} status change(s) saved to MongoDB.`,
+        `Checked ${s.checked || 0} shipment(s) — ${s.updated || 0} status change(s) saved to MongoDB${extra}.`,
         "success"
       );
       await loadShipments();
@@ -231,6 +244,39 @@ export default function HomePage() {
     } finally {
       setSyncing(false);
     }
+  }
+
+  function downloadTemplate() {
+    const wb = XLSX.utils.book_new();
+    const dataAoa = [
+      ["S.NO", "NAME", "STATE", "AMOUNT", "TRACKING ID"],
+      [1, "SAMPLE PARTY NAME (REPLACE ME)", "DELHI", 5000, "13090326373976"],
+      [2, "SAMPLE BIGSHIP ORDER (REPLACE ME)", "MAHARASHTRA", 3200, "323808087"],
+    ];
+    const ws = XLSX.utils.aoa_to_sheet(dataAoa);
+    ws["!cols"] = [{ wch: 8 }, { wch: 36 }, { wch: 20 }, { wch: 14 }, { wch: 22 }];
+    for (const ref of ["E2", "E3"]) {
+      if (ws[ref]) {
+        ws[ref].t = "s";
+        ws[ref].z = "@";
+      }
+    }
+    XLSX.utils.book_append_sheet(wb, ws, "DATA");
+
+    const infoAoa = [
+      ["Column Name", "Required", "Format / Notes", "Example"],
+      ["S.NO", "Optional", "Serial number (1, 2, 3...)", "1"],
+      ["NAME", "Yes", "Party / Customer / Invoice name", "ADCON ENTERPRISE"],
+      ["STATE", "Optional", "Destination state", "WEST BENGAL"],
+      ["AMOUNT", "Optional", "Numeric invoice amount", "16800"],
+      ["TRACKING ID", "Yes", "Delhivery AWB or Bigship LR/AWB/Order ID (keep as Text)", "13090326373976"],
+    ];
+    const infoWs = XLSX.utils.aoa_to_sheet(infoAoa);
+    infoWs["!cols"] = [{ wch: 16 }, { wch: 12 }, { wch: 62 }, { wch: 22 }];
+    XLSX.utils.book_append_sheet(wb, infoWs, "INSTRUCTIONS");
+
+    XLSX.writeFile(wb, "cargo-upload-template.xlsx");
+    showToast("Downloaded Excel template (cargo-upload-template.xlsx). Fill the DATA sheet and upload.", "info");
   }
 
   async function handleDelete(trackingId) {
@@ -310,6 +356,7 @@ export default function HomePage() {
         String(s.trackingId || "").toLowerCase().includes(q) ||
         String(s.awb || "").toLowerCase().includes(q) ||
         String(s.lrNumber || "").toLowerCase().includes(q) ||
+        String(s.orderId || s.rawMeta?.masterOrderId || "").toLowerCase().includes(q) ||
         String(s.state || "").toLowerCase().includes(q) ||
         String(s.status || "").toLowerCase().includes(q)
       );
@@ -460,6 +507,19 @@ export default function HomePage() {
               {syncing ? "Tracking..." : "Track Active Now"}
             </button>
             <button
+              onClick={() => handleSync(false, null, true)}
+              disabled={syncing}
+              title="Re-track failed, not found, pending, or undelivered shipments using public & account APIs"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border disabled:opacity-60 text-xs font-semibold transition cursor-pointer ${
+                (summary?.failed ?? 0) > 0
+                  ? "border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800"
+                  : "border-slate-200 bg-white hover:bg-slate-50 text-slate-700"
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              Retry Failed ({summary?.failed ?? 0})
+            </button>
+            <button
               onClick={() => handleSync(true)}
               disabled={syncing}
               title="Re-check all shipments including Delivered"
@@ -570,7 +630,7 @@ export default function HomePage() {
                 Upload Excel / CSV (`DATA FILE.xlsx`)
               </h2>
               <p className="text-xs text-slate-500">
-                Data saves permanently in MongoDB &amp; immediately syncs Delhivery + Bigship statuses.
+                Step 1: Download the exact Excel template · Step 2: Copy-paste your data into the <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">DATA</code> sheet · Step 3: Upload to sync Delhivery &amp; Bigship.
                 {summary?.lastUpload && (
                   <span className="ml-1 text-slate-600 font-medium">
                     (Last file: {summary.lastUpload.fileName})
@@ -580,7 +640,15 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={downloadTemplate}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              1. Download Excel Format
+            </button>
             <input
               ref={fileInputRef}
               type="file"
@@ -594,7 +662,7 @@ export default function HomePage() {
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold shadow-sm transition cursor-pointer"
             >
               <Upload className="w-4 h-4" />
-              {uploading ? "Uploading & Tracking..." : "Choose Excel File"}
+              {uploading ? "Uploading & Tracking..." : "2. Upload Filled Excel"}
             </button>
           </div>
         </div>
@@ -623,6 +691,7 @@ export default function HomePage() {
                 <option value="DELIVERED">Delivered</option>
                 <option value="IN_TRANSIT_GROUP">In Transit / OFD / Pickup</option>
                 <option value="ATTENTION_GROUP">Undelivered / RTO / Not Found</option>
+                <option value="NOT_FOUND">Failed / Not Found Only</option>
                 <option value="PENDING">Pending Sync</option>
               </select>
 
@@ -704,12 +773,31 @@ export default function HomePage() {
                           {s.awb && s.awb !== s.trackingId && (
                             <div className="text-[10px] text-slate-400">AWB: {s.awb}</div>
                           )}
+                          {(s.orderId || s.rawMeta?.masterOrderId) && (
+                            <div className="text-[10px] text-indigo-600 font-sans font-medium">
+                              Order ID: {s.orderId || s.rawMeta?.masterOrderId}
+                            </div>
+                          )}
                         </td>
-                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">{s.courier || "—"}</td>
+                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                          <div>{s.courier || "—"}</div>
+                          {s.rawMeta?.bigshipAccount && (
+                            <div className="text-[10px] text-slate-400 truncate max-w-[140px]" title={s.rawMeta.bigshipAccount}>
+                              {s.rawMeta.bigshipAccount}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-4 whitespace-nowrap">
                           <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold border ${badgeCls}`}>
                             {s.status || "Pending"}
                           </span>
+                          {(s.scans?.length > 0 || s.retryCount > 0) && (
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              {s.scans?.length ? `${s.scans.length} timestamps` : ""}
+                              {s.scans?.length && s.retryCount > 0 ? " · " : ""}
+                              {s.retryCount > 0 ? `${s.retryCount} retries` : ""}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-slate-600 max-w-[220px]">
                           <div className="truncate" title={s.remarks || ""}>
@@ -720,7 +808,7 @@ export default function HomePage() {
                           )}
                         </td>
                         <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
-                          <div>{formatDate(s.eventTime || s.deliveryDate || s.lastCheckedAt)}</div>
+                          <div>{formatDate(s.eventTime || s.deliveryDate || s.lastCheckedAt, true)}</div>
                         </td>
                         <td
                           className="py-3 px-4 text-right whitespace-nowrap"
@@ -728,7 +816,14 @@ export default function HomePage() {
                         >
                           <div className="inline-flex items-center gap-1">
                             <button
-                              title="Refresh this shipment"
+                              title="View full timestamps & order history"
+                              onClick={() => setSelectedShipment(s)}
+                              className="p-1.5 rounded-lg hover:bg-indigo-50 text-slate-500 hover:text-indigo-600 cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              title="Re-track this shipment now"
                               onClick={() => handleSync(true, [s.trackingId])}
                               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-indigo-600 cursor-pointer"
                             >
@@ -769,7 +864,7 @@ export default function HomePage() {
           onClick={() => setSelectedShipment(null)}
         >
           <div
-            className="bg-white rounded-2xl max-w-xl w-full max-h-[85vh] overflow-y-auto shadow-2xl border border-slate-200 p-6"
+            className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto shadow-2xl border border-slate-200 p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100">
@@ -778,48 +873,132 @@ export default function HomePage() {
                   Shipment #{selectedShipment.sno}
                 </span>
                 <h3 className="text-lg font-bold text-slate-900 mt-0.5">{selectedShipment.name}</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Tracking ID: <span className="font-mono font-semibold text-slate-700">{selectedShipment.trackingId}</span>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 mt-1">
+                  <span>
+                    Tracking ID: <span className="font-mono font-semibold text-slate-700">{selectedShipment.trackingId}</span>
+                  </span>
                   {selectedShipment.awb && selectedShipment.awb !== selectedShipment.trackingId && (
-                    <span className="ml-2">· AWB: {selectedShipment.awb}</span>
+                    <span>· AWB: <span className="font-mono font-semibold text-slate-700">{selectedShipment.awb}</span></span>
                   )}
-                </p>
+                  {selectedShipment.lrNumber && (
+                    <span>· LR: <span className="font-mono font-semibold text-slate-700">{selectedShipment.lrNumber}</span></span>
+                  )}
+                  {(selectedShipment.orderId || selectedShipment.rawMeta?.masterOrderId) && (
+                    <span>
+                      · Order ID:{" "}
+                      <span className="font-mono font-semibold text-indigo-700">
+                        {selectedShipment.orderId || selectedShipment.rawMeta?.masterOrderId}
+                      </span>
+                    </span>
+                  )}
+                </div>
               </div>
-              <button
-                onClick={() => setSelectedShipment(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => handleSync(true, [selectedShipment.trackingId])}
+                  disabled={syncing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+                  {syncing ? "Syncing..." : "Re-track Now"}
+                </button>
+                <button
+                  onClick={() => setSelectedShipment(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 py-4 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 py-4 text-xs">
               <div className="bg-slate-50 rounded-xl p-3">
                 <div className="text-slate-500">Current Status</div>
                 <div className="font-bold text-slate-900 mt-1">{selectedShipment.status}</div>
               </div>
               <div className="bg-slate-50 rounded-xl p-3">
-                <div className="text-slate-500">Courier</div>
+                <div className="text-slate-500">Courier / Account</div>
                 <div className="font-bold text-slate-900 mt-1">{selectedShipment.courier || "—"}</div>
-              </div>
-              <div className="bg-slate-50 rounded-xl p-3">
-                <div className="text-slate-500">State / Destination</div>
-                <div className="font-bold text-slate-900 mt-1">
-                  {selectedShipment.location || selectedShipment.state || "—"}
-                </div>
+                {selectedShipment.rawMeta?.bigshipAccount && (
+                  <div className="text-[10px] text-slate-500 mt-0.5 truncate">{selectedShipment.rawMeta.bigshipAccount}</div>
+                )}
               </div>
               <div className="bg-slate-50 rounded-xl p-3">
                 <div className="text-slate-500">Invoice Amount</div>
                 <div className="font-bold text-slate-900 mt-1">{formatINR(selectedShipment.amount)}</div>
               </div>
+              <div className="bg-slate-50 rounded-xl p-3">
+                <div className="text-slate-500">Order Placed At</div>
+                <div className="font-semibold text-slate-900 mt-1">
+                  {formatDate(selectedShipment.orderPlacedAt, true)}
+                </div>
+              </div>
+              <div className="bg-slate-50 rounded-xl p-3">
+                <div className="text-slate-500">State / Location</div>
+                <div className="font-semibold text-slate-900 mt-1">
+                  {selectedShipment.location || selectedShipment.state || "—"}
+                </div>
+              </div>
+              <div className="bg-slate-50 rounded-xl p-3">
+                <div className="text-slate-500">Last Checked / Retries</div>
+                <div className="font-semibold text-slate-900 mt-1">
+                  {formatDate(selectedShipment.lastCheckedAt, true)}
+                  {selectedShipment.retryCount > 0 ? ` (${selectedShipment.retryCount} retries)` : ""}
+                </div>
+              </div>
             </div>
 
+            {selectedShipment.lastError && (
+              <div className="mb-4 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800">
+                <strong>Last Tracking Note:</strong> {selectedShipment.lastError}
+              </div>
+            )}
+
+            {/* Full Courier Scan Timestamps */}
             <div className="mt-2">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center justify-between mb-3">
+                <span className="flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                  All Courier Scan Timestamps ({selectedShipment.scans?.length || 0})
+                </span>
+              </h4>
+              {!selectedShipment.scans?.length ? (
+                <div className="text-xs text-slate-500 bg-slate-50 rounded-xl p-3 mb-4">
+                  No courier scan checkpoints captured yet. Click <strong>Re-track Now</strong> above to fetch live public &amp; account timestamps.
+                </div>
+              ) : (
+                <div className="space-y-2.5 mb-5 max-h-64 overflow-y-auto pr-1">
+                  {selectedShipment.scans.map((sc, i) => (
+                    <div key={i} className="flex gap-3 text-xs border-l-2 border-emerald-400 pl-3 py-1 bg-slate-50/70 rounded-r-lg">
+                      <div className="flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">{sc.status}</span>
+                          {sc.source && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-medium">
+                              {sc.source}
+                            </span>
+                          )}
+                        </div>
+                        {sc.remarks && <div className="text-slate-600 mt-0.5">{sc.remarks}</div>}
+                        <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          {formatDate(sc.timestamp, true)}
+                          {sc.location ? ` · ${sc.location}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Agent Status Change History */}
+            <div className="mt-2 pt-4 border-t border-slate-100">
               <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-3">
                 <History className="w-3.5 h-3.5 text-indigo-600" />
-                Status Change History
+                Order &amp; Agent Status History ({selectedShipment.history?.length || 0})
               </h4>
-              <div className="space-y-3">
+              <div className="space-y-3 max-h-56 overflow-y-auto pr-1">
                 {(selectedShipment.history || [])
                   .slice()
                   .reverse()
@@ -830,7 +1009,7 @@ export default function HomePage() {
                         {h.remarks && <div className="text-slate-600 mt-0.5">{h.remarks}</div>}
                         <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
                           <Clock className="w-3 h-3" />
-                          {formatDate(h.eventTime || h.recordedAt)}
+                          {formatDate(h.eventTime || h.recordedAt, true)}
                           {h.location ? ` · ${h.location}` : ""}
                         </div>
                       </div>

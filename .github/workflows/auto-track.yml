@@ -35,5 +35,7 @@ jobs:
           MONGO_URI: ${{ secrets.MONGO_URI }}
           BIGSHIP_EMAIL: ${{ secrets.BIGSHIP_EMAIL }}
           BIGSHIP_PASSWORD: ${{ secrets.BIGSHIP_PASSWORD }}
+          BIGSHIP_EMAIL_2: ${{ secrets.BIGSHIP_EMAIL_2 }}
+          BIGSHIP_PASSWORD_2: ${{ secrets.BIGSHIP_PASSWORD_2 }}
           FORCE_ALL: ${{ github.event.inputs.force_all || 'false' }}
         run: npm run track

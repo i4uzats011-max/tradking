@@ -21,6 +21,7 @@ function normalizeRow(raw, idx) {
     entries["TRACKING_ID"] ??
     entries["TRACKING"] ??
     entries["AWB"] ??
+    entries["AWB NUMBER"] ??
     entries["LR NO"] ??
     entries["LR NUMBER"] ??
     "";
@@ -30,6 +31,7 @@ function normalizeRow(raw, idx) {
   const snoRaw = entries["S.NO"] ?? entries["S NO"] ?? entries["SNO"] ?? entries["SR NO"] ?? idx + 1;
   const sno = Number(snoRaw) || idx + 1;
   const name = String(entries["NAME"] ?? entries["PARTY NAME"] ?? entries["CUSTOMER"] ?? "Unnamed").trim();
+  if (name.includes("(REPLACE ME)")) return null;
   const state = String(entries["STATE"] ?? "").trim();
   const amount = Number(String(entries["AMOUNT"] ?? "0").replace(/[^0-9.-]/g, "")) || 0;
 
@@ -116,6 +118,9 @@ export async function POST(request) {
           courier: guessed === "DELHIVERY" ? "Delhivery" : guessed === "BIGSHIP" ? "Bigship" : "Auto",
           awb: null,
           lrNumber: null,
+          orderId: null,
+          orderPlacedAt: null,
+          expectedDelivery: null,
           status: "Pending",
           statusCategory: "PENDING",
           remarks: "Uploaded — awaiting tracking sync",
@@ -124,6 +129,10 @@ export async function POST(request) {
           deliveryDate: null,
           pickupDate: null,
           attempts: null,
+          scans: [],
+          retryCount: 0,
+          lastAttemptFailed: false,
+          lastError: null,
           sourceFile: fileName,
           history: [
             {
