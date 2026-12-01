@@ -1,0 +1,39 @@
+name: Auto Track Shipments
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_all:
+        description: "Re-check all shipments including already delivered"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated tracking agent
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          BIGSHIP_EMAIL: ${{ secrets.BIGSHIP_EMAIL }}
+          BIGSHIP_PASSWORD: ${{ secrets.BIGSHIP_PASSWORD }}
+          FORCE_ALL: ${{ github.event.inputs.force_all || 'false' }}
+        run: npm run track

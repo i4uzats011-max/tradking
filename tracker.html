@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cargo Tracker Agent — Portable Single-File App</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900 antialiased">
+  <div id="app"></div>
+
+  <script>
+    (function () {
+      const STORAGE_TOKEN = "cargo_tracker_bearer_v1";
+      const STORAGE_API = "cargo_tracker_api_url_v1";
+      const STORAGE_USER = "cargo_tracker_user_v1";
+
+      function defaultApiUrl() {
+        if (window.location.protocol.startsWith("http")) {
+          return window.location.origin;
+        }
+        return localStorage.getItem(STORAGE_API) || "http://localhost:3000";
+      }
+
+      const state = {
+        apiUrl: localStorage.getItem(STORAGE_API) || defaultApiUrl(),
+        token: localStorage.getItem(STORAGE_TOKEN) || "",
+        user: localStorage.getItem(STORAGE_USER) || "",
+        shipments: [],
+        summary: null,
+        logs: [],
+        loading: false,
+        syncing: false,
+        uploading: false,
+        search: "",
+        statusFilter: "ALL",
+        courierFilter: "ALL",
+        selected: null,
+        showLogs: false,
+        toast: null,
+        loginError: "",
+      };
+
+      const BADGE = {
+        DELIVERED: "bg-emerald-50 text-emerald-700 border-emerald-200",
+        OUT_FOR_DELIVERY: "bg-sky-50 text-sky-700 border-sky-200",
+        IN_TRANSIT: "bg-blue-50 text-blue-700 border-blue-200",
+        PICKUP_SCHEDULED: "bg-indigo-50 text-indigo-700 border-indigo-200",
+        UNDELIVERED: "bg-amber-50 text-amber-800 border-amber-200",
+        RTO: "bg-rose-50 text-rose-700 border-rose-200",
+        CANCELLED: "bg-slate-100 text-slate-600 border-slate-200",
+        NOT_FOUND: "bg-red-50 text-red-700 border-red-200",
+        PENDING: "bg-slate-100 text-slate-700 border-slate-200",
+      };
+
+      function esc(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function fmtDate(val) {
+        if (!val) return "—";
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return esc(val);
+        return d.toLocaleString("en-IN", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+      }
+
+      function fmtINR(val) {
+        return new Intl.NumberFormat("en-IN", {
+          style: "currency",
+          currency: "INR",
+          maximumFractionDigits: 0,
+        }).format(Number(val) || 0);
+      }
+
+      function toast(message, type = "info") {
+        state.toast = { message, type };
+        render();
+        setTimeout(() => {
+          if (state.toast && state.toast.message === message) {
+            state.toast = null;
+            render();
+          }
+        }, 5000);
+      }
+
+      async function api(path, options = {}) {
+        const base = state.apiUrl.replace(/\/+$/, "");
+        const headers = Object.assign(
+          { "Content-Type": "application/json" },
+          options.headers || {}
+        );
+        if (state.token) {
+          headers["Authorization"] = "Bearer " + state.token;
+        }
+        const res = await fetch(base + path, {
+          ...options,
+          headers,
+        });
+        if (res.status === 401 && path !== "/api/auth/login") {
+          logout();
+          throw new Error("Session expired. Please sign in again.");
+        }
+        return res;
+      }
+
+      async function login(apiUrl, username, password) {
+        state.apiUrl = apiUrl.trim().replace(/\/+$/, "");
+        localStorage.setItem(STORAGE_API, state.apiUrl);
+        state.loginError = "";
+        render();
+        try {
+          const res = await api("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            state.loginError = data.error || "Invalid credentials";
+            render();
+            return;
+          }
+          state.token = data.token;
+          state.user = data.user.username;
+          localStorage.setItem(STORAGE_TOKEN, state.token);
+          localStorage.setItem(STORAGE_USER, state.user);
+          await loadShipments();
+        } catch (err) {
+          state.loginError =
+            "Could not reach server (" + state.apiUrl + "): " + err.message;
+          render();
+        }
+      }
+
+      function logout() {
+        state.token = "";
+        state.user = "";
+        state.shipments = [];
+        state.summary = null;
+        localStorage.removeItem(STORAGE_TOKEN);
+        localStorage.removeItem(STORAGE_USER);
+        render();
+      }
+
+      async function loadShipments() {
+        state.loading = true;
+        render();
+        try {
+          const res = await api("/api/shipments");
+          const data = await res.json();
+          if (data.ok) {
+            state.shipments = data.shipments || [];
+            state.summary = data.summary || null;
+          }
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          state.loading = false;
+          render();
+        }
+      }
+
+      async function handleFile(file) {
+        if (!file) return;
+        state.uploading = true;
+        render();
+        try {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf, { type: "array" });
+          const sheetName =
+            wb.SheetNames.find((n) => n.trim().toUpperCase() === "DATA") ||
+            wb.SheetNames[0];
+          const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
+          if (!rows.length) {
+            toast("No rows found in Excel/CSV.", "error");
+            return;
+          }
+          const res = await api("/api/shipments/upload", {
+            method: "POST",
+            body: JSON.stringify({ fileName: file.name, rows, autoTrack: true }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            toast(data.error || "Upload failed", "error");
+            return;
+          }
+          toast(
+            `Saved ${data.totalRows} shipments (${data.inserted} new, ${data.updated} updated). Synced ${data.trackSummary?.updated || 0} status change(s).`,
+            "success"
+          );
+          await loadShipments();
+        } catch (err) {
+          toast("Upload error: " + err.message, "error");
+        } finally {
+          state.uploading = false;
+          render();
+        }
+      }
+
+      async function syncNow(forceAll = false, trackingIds = null) {
+        state.syncing = true;
+        render();
+        try {
+          const res = await api("/api/track", {
+            method: "POST",
+            body: JSON.stringify({ forceAll, trackingIds }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            toast(data.error || "Sync failed", "error");
+            return;
+          }
+          const s = data.summary || {};
+          toast(`Checked ${s.checked || 0} shipment(s) — ${s.updated || 0} status change(s) updated.`, "success");
+          await loadShipments();
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          state.syncing = false;
+          render();
+        }
+      }
+
+      async function deleteRow(trackingId) {
+        if (!confirm("Delete tracking ID " + trackingId + " from MongoDB?")) return;
+        const res = await api("/api/shipments?trackingId=" + encodeURIComponent(trackingId), {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          toast("Deleted " + trackingId, "info");
+          await loadShipments();
+        }
+      }
+
+      async function openLogs() {
+        state.showLogs = true;
+        render();
+        try {
+          const res = await api("/api/logs");
+          const data = await res.json();
+          state.logs = data.logs || [];
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        render();
+      }
+
+      function getFiltered() {
+        const q = state.search.trim().toLowerCase();
+        return state.shipments.filter((s) => {
+          if (state.statusFilter !== "ALL") {
+            if (state.statusFilter === "IN_TRANSIT_GROUP") {
+              if (!["IN_TRANSIT", "OUT_FOR_DELIVERY", "PICKUP_SCHEDULED"].includes(s.statusCategory)) return false;
+            } else if (state.statusFilter === "ATTENTION_GROUP") {
+              if (!["UNDELIVERED", "RTO", "CANCELLED", "NOT_FOUND"].includes(s.statusCategory)) return false;
+            } else if (s.statusCategory !== state.statusFilter) return false;
+          }
+          if (state.courierFilter !== "ALL") {
+            if (!(s.courier || "").toLowerCase().includes(state.courierFilter.toLowerCase())) return false;
+          }
+          if (!q) return true;
+          return (
+            String(s.name || "").toLowerCase().includes(q) ||
+            String(s.trackingId || "").toLowerCase().includes(q) ||
+            String(s.awb || "").toLowerCase().includes(q) ||
+            String(s.state || "").toLowerCase().includes(q) ||
+            String(s.status || "").toLowerCase().includes(q)
+          );
+        });
+      }
+
+      function exportCsv() {
+        const rows = getFiltered();
+        const headers = ["S.NO", "NAME", "STATE", "AMOUNT", "TRACKING ID", "COURIER", "AWB", "STATUS", "REMARKS", "UPDATED"];
+        const lines = [headers.join(",")];
+        rows.forEach((s) => {
+          lines.push([
+            s.sno,
+            '"' + String(s.name || "").replace(/"/g, '""') + '"',
+            '"' + String(s.state || "").replace(/"/g, '""') + '"',
+            s.amount || 0,
+            '"' + s.trackingId + '"',
+            '"' + (s.courier || "") + '"',
+            '"' + (s.awb || "") + '"',
+            '"' + (s.status || "") + '"',
+            '"' + String(s.remarks || "").replace(/"/g, '""') + '"',
+            '"' + (s.eventTime || s.deliveryDate || s.lastCheckedAt || "") + '"',
+          ].join(","));
+        });
+        const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "cargo-tracking-" + new Date().toISOString().slice(0, 10) + ".csv";
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
+      function render() {
+        const root = document.getElementById("app");
+        if (!state.token) {
+          root.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 p-4">
+              <div class="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 p-8">
+                <div class="mb-6">
+                  <span class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 mb-2">PORTABLE 1-FILE TRACKER</span>
+                  <h1 class="text-xl font-bold text-slate-900">Cargo Tracker Agent</h1>
+                  <p class="text-xs text-slate-500 mt-0.5">Connects directly to your Vercel Next.js API &amp; MongoDB</p>
+                </div>
+                <form id="loginForm" class="space-y-4">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Vercel / Next.js Server URL</label>
+                    <input id="fApiUrl" type="url" required value="${esc(state.apiUrl)}" placeholder="https://your-app.vercel.app"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">User ID</label>
+                    <input id="fUser" type="text" required placeholder="Enter user ID"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">Password</label>
+                    <input id="fPass" type="password" required placeholder="Enter password"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  ${state.loginError ? `<div class="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 font-medium">${esc(state.loginError)}</div>` : ""}
+                  <button type="submit" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-sm cursor-pointer">
+                    Sign In &amp; Load MongoDB
+                  </button>
+                </form>
+              </div>
+            </div>
+          `;
+          document.getElementById("loginForm").onsubmit = (e) => {
+            e.preventDefault();
+            login(
+              document.getElementById("fApiUrl").value,
+              document.getElementById("fUser").value,
+              document.getElementById("fPass").value
+            );
+          };
+          return;
+        }
+
+        const filtered = getFiltered();
+        const s = state.summary || {};
+
+        root.innerHTML = `
+          <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div class="flex items-center gap-2">
+                  <h1 class="text-lg font-bold text-slate-900">Cargo Tracker Agent</h1>
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Portable HTML · Live MongoDB</span>
+                </div>
+                <p class="text-xs text-slate-500">API: <span class="font-mono">${esc(state.apiUrl)}</span> · Last Sync: ${s.lastAgentRun?.ranAt ? fmtDate(s.lastAgentRun.ranAt) : "Not synced yet"}</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btnLogs" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer">Agent Logs</button>
+                <button id="btnSync" ${state.syncing ? "disabled" : ""} class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-xs font-semibold text-white cursor-pointer">
+                  ${state.syncing ? "Tracking..." : "Track Active Now"}
+                </button>
+                <button id="btnForce" ${state.syncing ? "disabled" : ""} class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 cursor-pointer">Force Check All</button>
+                <button id="btnLogout" class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-xs font-semibold text-slate-600 cursor-pointer">Logout</button>
+              </div>
+            </div>
+          </header>
+
+          <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+            ${state.toast ? `
+              <div class="rounded-xl px-4 py-3 text-sm font-medium border flex items-center justify-between ${
+                state.toast.type === "error" ? "bg-red-50 border-red-200 text-red-800" :
+                state.toast.type === "success" ? "bg-emerald-50 border-emerald-200 text-emerald-800" :
+                "bg-indigo-50 border-indigo-200 text-indigo-800"
+              }">
+                <span>${esc(state.toast.message)}</span>
+                <button id="closeToast" class="ml-4 font-bold">✕</button>
+              </div>` : ""}
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div class="bg-white rounded-2xl border border-slate-200 p-4">
+                <div class="text-xs font-semibold text-slate-500">TOTAL SHIPMENTS</div>
+                <div class="mt-2 text-2xl font-bold">${s.total ?? 0}</div>
+                <div class="mt-1 text-xs text-slate-500">Total Value: <strong class="text-slate-700">${fmtINR(s.totalAmount)}</strong></div>
+              </div>
+              <div class="bg-white rounded-2xl border border-slate-200 p-4">
+                <div class="text-xs font-semibold text-slate-500">DELIVERED</div>
+                <div class="mt-2 text-2xl font-bold text-emerald-700">${s.delivered ?? 0}</div>
+                <div class="mt-1 text-xs text-slate-500">Completed deliveries</div>
+              </div>
+              <div class="bg-white rounded-2xl border border-slate-200 p-4">
+                <div class="text-xs font-semibold text-slate-500">IN TRANSIT / ACTIVE</div>
+                <div class="mt-2 text-2xl font-bold text-blue-700">${s.inTransit ?? 0}</div>
+                <div class="mt-1 text-xs text-slate-500">Auto-tracked by agent</div>
+              </div>
+              <div class="bg-white rounded-2xl border border-slate-200 p-4">
+                <div class="text-xs font-semibold text-slate-500">PENDING / ATTENTION</div>
+                <div class="mt-2 text-2xl font-bold text-amber-700">${(s.attention ?? 0) + (s.pending ?? 0)}</div>
+                <div class="mt-1 text-xs text-slate-500">${s.attention ?? 0} NDR/RTO · ${s.pending ?? 0} Pending</div>
+              </div>
+            </div>
+
+            <div class="rounded-2xl border-2 border-dashed border-slate-300 bg-white p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div>
+                <h2 class="text-sm font-bold text-slate-900">Upload Excel / CSV (DATA FILE.xlsx)</h2>
+                <p class="text-xs text-slate-500">Uploads directly to MongoDB &amp; triggers instant courier status sync.</p>
+              </div>
+              <div>
+                <input id="excelInput" type="file" accept=".xlsx,.xls,.csv" class="hidden" />
+                <button id="btnUpload" ${state.uploading ? "disabled" : ""} class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer">
+                  ${state.uploading ? "Uploading & Tracking..." : "Choose Excel File"}
+                </button>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2.5 flex-1">
+                  <input id="fSearch" type="text" value="${esc(state.search)}" placeholder="Search party name, tracking ID, state, status..."
+                    class="flex-1 min-w-[200px] max-w-sm px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                  <select id="fStatus" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white">
+                    <option value="ALL" ${state.statusFilter === "ALL" ? "selected" : ""}>All Statuses</option>
+                    <option value="DELIVERED" ${state.statusFilter === "DELIVERED" ? "selected" : ""}>Delivered</option>
+                    <option value="IN_TRANSIT_GROUP" ${state.statusFilter === "IN_TRANSIT_GROUP" ? "selected" : ""}>In Transit / OFD / Pickup</option>
+                    <option value="ATTENTION_GROUP" ${state.statusFilter === "ATTENTION_GROUP" ? "selected" : ""}>Undelivered / RTO / Not Found</option>
+                    <option value="PENDING" ${state.statusFilter === "PENDING" ? "selected" : ""}>Pending Sync</option>
+                  </select>
+                  <select id="fCourier" class="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white">
+                    <option value="ALL" ${state.courierFilter === "ALL" ? "selected" : ""}>All Couriers</option>
+                    <option value="Delhivery" ${state.courierFilter === "Delhivery" ? "selected" : ""}>Delhivery</option>
+                    <option value="Bigship" ${state.courierFilter === "Bigship" ? "selected" : ""}>Bigship</option>
+                  </select>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="text-xs text-slate-500">Showing ${filtered.length} of ${state.shipments.length}</span>
+                  <button id="btnCsv" class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold cursor-pointer">Export CSV</button>
+                </div>
+              </div>
+
+              <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr class="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase text-slate-500">
+                      <th class="py-3 px-4">#</th>
+                      <th class="py-3 px-4">Party / Invoice</th>
+                      <th class="py-3 px-4">State</th>
+                      <th class="py-3 px-4 text-right">Amount</th>
+                      <th class="py-3 px-4">Tracking ID</th>
+                      <th class="py-3 px-4">Courier</th>
+                      <th class="py-3 px-4">Status</th>
+                      <th class="py-3 px-4">Remarks / Location</th>
+                      <th class="py-3 px-4">Updated</th>
+                      <th class="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    ${state.loading && !state.shipments.length ? `<tr><td colspan="10" class="py-12 text-center text-slate-500">Loading from MongoDB...</td></tr>` :
+                      !filtered.length ? `<tr><td colspan="10" class="py-12 text-center text-slate-500">No shipments found. Upload an Excel file above.</td></tr>` :
+                      filtered.map((item) => `
+                        <tr data-tid="${esc(item.trackingId)}" class="hover:bg-indigo-50/40 cursor-pointer row-item">
+                          <td class="py-3 px-4 font-semibold text-slate-500">${esc(item.sno)}</td>
+                          <td class="py-3 px-4 font-semibold text-slate-900 max-w-[220px] truncate">${esc(item.name)}</td>
+                          <td class="py-3 px-4 text-slate-600 whitespace-nowrap">${esc(item.state || "—")}</td>
+                          <td class="py-3 px-4 text-right font-semibold whitespace-nowrap">${fmtINR(item.amount)}</td>
+                          <td class="py-3 px-4 font-mono whitespace-nowrap">
+                            <div>${esc(item.trackingId)}</div>
+                            ${item.awb && item.awb !== item.trackingId ? `<div class="text-[10px] text-slate-400">AWB: ${esc(item.awb)}</div>` : ""}
+                          </td>
+                          <td class="py-3 px-4 whitespace-nowrap">${esc(item.courier || "—")}</td>
+                          <td class="py-3 px-4 whitespace-nowrap">
+                            <span class="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold border ${BADGE[item.statusCategory] || BADGE.PENDING}">${esc(item.status || "Pending")}</span>
+                          </td>
+                          <td class="py-3 px-4 text-slate-600 max-w-[220px] truncate">${esc(item.remarks || "—")}</td>
+                          <td class="py-3 px-4 text-slate-500 whitespace-nowrap">${fmtDate(item.eventTime || item.deliveryDate || item.lastCheckedAt)}</td>
+                          <td class="py-3 px-4 text-right whitespace-nowrap">
+                            <button data-refresh="${esc(item.trackingId)}" class="px-2 py-1 rounded hover:bg-slate-100 text-indigo-600 font-semibold">↻</button>
+                            <button data-del="${esc(item.trackingId)}" class="px-2 py-1 rounded hover:bg-rose-50 text-rose-600 font-semibold">✕</button>
+                          </td>
+                        </tr>
+                      `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </main>
+
+          ${state.selected ? `
+            <div id="detailBg" class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+              <div class="bg-white rounded-2xl max-w-xl w-full max-h-[85vh] overflow-y-auto p-6 shadow-2xl">
+                <div class="flex justify-between items-start pb-3 border-b border-slate-100">
+                  <div>
+                    <div class="text-[11px] font-bold text-indigo-600">SHIPMENT #${esc(state.selected.sno)}</div>
+                    <h3 class="text-lg font-bold">${esc(state.selected.name)}</h3>
+                    <div class="text-xs text-slate-500 font-mono">${esc(state.selected.trackingId)}</div>
+                  </div>
+                  <button id="closeDetail" class="px-2 py-1 rounded-lg hover:bg-slate-100">✕</button>
+                </div>
+                <div class="mt-4 space-y-2.5 text-xs">
+                  ${(state.selected.history || []).slice().reverse().map((h) => `
+                    <div class="border-l-2 border-indigo-200 pl-3 py-0.5">
+                      <div class="font-semibold">${esc(h.status)}</div>
+                      <div class="text-slate-600">${esc(h.remarks || "")}</div>
+                      <div class="text-[11px] text-slate-400">${fmtDate(h.eventTime || h.recordedAt)}</div>
+                    </div>
+                  `).join("")}
+                </div>
+              </div>
+            </div>` : ""}
+
+          ${state.showLogs ? `
+            <div id="logsBg" class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+              <div class="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 shadow-2xl">
+                <div class="flex justify-between items-center pb-3 border-b border-slate-100">
+                  <h3 class="text-base font-bold">Automated Agent Sync Logs</h3>
+                  <button id="closeLogs" class="px-2 py-1 rounded-lg hover:bg-slate-100">✕</button>
+                </div>
+                <div class="mt-4 space-y-2.5 text-xs">
+                  ${!state.logs.length ? `<div class="text-slate-500 text-center py-6">No logs yet.</div>` :
+                    state.logs.map((l) => `
+                      <div class="border border-slate-200 rounded-xl p-3">
+                        <div class="flex justify-between font-semibold">
+                          <span>${esc(l.source).toUpperCase()}</span>
+                          <span class="text-slate-500">${fmtDate(l.ranAt)}</span>
+                        </div>
+                        <div class="text-slate-600 mt-1">Checked ${l.checked} · Updated ${l.updated}</div>
+                      </div>
+                    `).join("")}
+                </div>
+              </div>
+            </div>` : ""}
+        `;
+
+        document.getElementById("btnSync").onclick = () => syncNow(false);
+        document.getElementById("btnForce").onclick = () => syncNow(true);
+        document.getElementById("btnLogout").onclick = logout;
+        document.getElementById("btnLogs").onclick = openLogs;
+        document.getElementById("btnCsv").onclick = exportCsv;
+        document.getElementById("btnUpload").onclick = () => document.getElementById("excelInput").click();
+        document.getElementById("excelInput").onchange = (e) => handleFile(e.target.files[0]);
+        if (document.getElementById("closeToast")) {
+          document.getElementById("closeToast").onclick = () => { state.toast = null; render(); };
+        }
+        document.getElementById("fSearch").oninput = (e) => {
+          const pos = e.target.selectionStart;
+          state.search = e.target.value;
+          render();
+          const el = document.getElementById("fSearch");
+          if (el) {
+            el.focus();
+            el.setSelectionRange(pos, pos);
+          }
+        };
+        document.getElementById("fStatus").onchange = (e) => { state.statusFilter = e.target.value; render(); };
+        document.getElementById("fCourier").onchange = (e) => { state.courierFilter = e.target.value; render(); };
+
+        document.querySelectorAll(".row-item").forEach((tr) => {
+          tr.onclick = () => {
+            const tid = tr.getAttribute("data-tid");
+            state.selected = state.shipments.find((x) => x.trackingId === tid) || null;
+            render();
+          };
+        });
+        document.querySelectorAll("[data-refresh]").forEach((btn) => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            syncNow(true, [btn.getAttribute("data-refresh")]);
+          };
+        });
+        document.querySelectorAll("[data-del]").forEach((btn) => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            deleteRow(btn.getAttribute("data-del"));
+          };
+        });
+        if (document.getElementById("detailBg")) {
+          document.getElementById("detailBg").onclick = (e) => {
+            if (e.target.id === "detailBg") { state.selected = null; render(); }
+          };
+          document.getElementById("closeDetail").onclick = () => { state.selected = null; render(); };
+        }
+        if (document.getElementById("logsBg")) {
+          document.getElementById("logsBg").onclick = (e) => {
+            if (e.target.id === "logsBg") { state.showLogs = false; render(); }
+          };
+          document.getElementById("closeLogs").onclick = () => { state.showLogs = false; render(); };
+        }
+      }
+
+      if (state.token) {
+        loadShipments();
+      } else {
+        render();
+      }
+    })();
+  </script>
+</body>
+</html>
