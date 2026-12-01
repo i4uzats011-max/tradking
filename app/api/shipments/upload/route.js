@@ -4,6 +4,8 @@ import { handleOptions, jsonWithCors } from "@/lib/cors.mjs";
 import { getCollections } from "@/lib/mongodb.mjs";
 import { guessCourier, syncShipmentsInDb } from "@/lib/tracker.mjs";
 
+export const maxDuration = 60;
+
 export async function OPTIONS(request) {
   return handleOptions(request);
 }
