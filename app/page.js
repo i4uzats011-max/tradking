@@ -73,6 +73,7 @@ function getCourierTrackUrl(shipment) {
 export default function HomePage() {
   const [authChecked, setAuthChecked] = useState(false);
   const [user, setUser] = useState(null);
+  const [authToken, setAuthToken] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -89,6 +90,9 @@ export default function HomePage() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [courierFilter, setCourierFilter] = useState("ALL");
+  const [stateFilter, setStateFilter] = useState("ALL");
+  const [fileFilter, setFileFilter] = useState("ALL");
+  const [selectedIds, setSelectedIds] = useState([]);
   const [selectedShipment, setSelectedShipment] = useState(null);
   const [logsModalOpen, setLogsModalOpen] = useState(false);
   const [logs, setLogs] = useState([]);
@@ -102,12 +106,51 @@ export default function HomePage() {
     }, 5000);
   }, []);
 
-  const loadShipments = useCallback(async () => {
+  const clearSession = useCallback((message = "") => {
+    try {
+      localStorage.removeItem("cargo_tracker_web_token_v1");
+    } catch {}
+    setAuthToken("");
+    setUser(null);
+    setShipments([]);
+    setSummary(null);
+    if (message) {
+      setLoginError(message);
+    }
+  }, []);
+
+  const apiFetch = useCallback(
+    async (url, options = {}) => {
+      let token = authToken;
+      if (!token) {
+        try {
+          token = localStorage.getItem("cargo_tracker_web_token_v1") || "";
+        } catch {}
+      }
+      const headers = new Headers(options.headers || {});
+      if (token && !headers.has("Authorization")) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const res = await fetch(url, {
+        ...options,
+        headers,
+        credentials: "include",
+        cache: options.cache || "no-store",
+      });
+      if (res.status === 401 && url !== "/api/auth/login" && url !== "/api/auth/me") {
+        clearSession("Session expired. Please sign in again.");
+      }
+      return res;
+    },
+    [authToken, clearSession]
+  );
+
+  const loadShipments = useCallback(async (overrideToken = "") => {
     setLoading(true);
     try {
-      const res = await fetch("/api/shipments", { cache: "no-store" });
+      const headers = overrideToken ? { Authorization: `Bearer ${overrideToken}` } : {};
+      const res = await apiFetch("/api/shipments", { headers });
       if (res.status === 401) {
-        setUser(null);
         return [];
       }
       const data = await res.json();
@@ -126,24 +169,30 @@ export default function HomePage() {
       setLoading(false);
     }
     return [];
-  }, [showToast]);
+  }, [apiFetch, showToast]);
 
   useEffect(() => {
     (async () => {
       try {
-        const res = await fetch("/api/auth/me", { cache: "no-store" });
+        const res = await apiFetch("/api/auth/me");
         if (res.ok) {
           const data = await res.json();
           if (data.authenticated) {
+            if (data.token) {
+              setAuthToken(data.token);
+              try {
+                localStorage.setItem("cargo_tracker_web_token_v1", data.token);
+              } catch {}
+            }
             setUser(data.user);
-            await loadShipments();
+            await loadShipments(data.token || "");
           }
         }
       } finally {
         setAuthChecked(true);
       }
     })();
-  }, [loadShipments]);
+  }, [apiFetch, loadShipments]);
 
   async function handleLogin(e) {
     e.preventDefault();
@@ -153,6 +202,7 @@ export default function HomePage() {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ username, password }),
       });
       const data = await res.json();
@@ -160,9 +210,15 @@ export default function HomePage() {
         setLoginError(data.error || "Invalid credentials");
         return;
       }
+      if (data.token) {
+        setAuthToken(data.token);
+        try {
+          localStorage.setItem("cargo_tracker_web_token_v1", data.token);
+        } catch {}
+      }
       setUser(data.user);
       setPassword("");
-      await loadShipments();
+      await loadShipments(data.token || "");
     } catch {
       setLoginError("Network error while logging in.");
     } finally {
@@ -171,10 +227,8 @@ export default function HomePage() {
   }
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setUser(null);
-    setShipments([]);
-    setSummary(null);
+    await apiFetch("/api/auth/logout", { method: "POST" });
+    clearSession();
   }
 
   async function handleExcelFile(file) {
@@ -190,7 +244,7 @@ export default function HomePage() {
         showToast("No rows found in the selected Excel/CSV file.", "error");
         return;
       }
-      const res = await fetch("/api/shipments/upload", {
+      const res = await apiFetch("/api/shipments/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fileName: file.name, rows, autoTrack: true }),
@@ -217,7 +271,7 @@ export default function HomePage() {
   async function handleSync(forceAll = false, trackingIds = null, onlyFailed = false) {
     setSyncing(true);
     try {
-      const res = await fetch("/api/track", {
+      const res = await apiFetch("/api/track", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -281,7 +335,7 @@ export default function HomePage() {
 
   async function handleDelete(trackingId) {
     if (!confirm(`Remove tracking ID ${trackingId} from MongoDB?`)) return;
-    const res = await fetch(`/api/shipments?trackingId=${encodeURIComponent(trackingId)}`, {
+    const res = await apiFetch(`/api/shipments?trackingId=${encodeURIComponent(trackingId)}`, {
       method: "DELETE",
     });
     if (res.ok) {
@@ -291,9 +345,67 @@ export default function HomePage() {
     }
   }
 
+  async function handleClearAll() {
+    if (!shipments.length) {
+      showToast("No shipments in database to delete.", "info");
+      return;
+    }
+    if (
+      !confirm(
+        `Delete ALL ${shipments.length} uploaded shipment entries from MongoDB? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    const res = await apiFetch("/api/shipments?all=true", {
+      method: "DELETE",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      setSelectedShipment(null);
+      setSelectedIds([]);
+      showToast(`Deleted all ${data.deleted ?? shipments.length} shipment(s) from MongoDB.`, "info");
+      await loadShipments();
+    } else {
+      showToast(data.error || "Could not delete shipments", "error");
+    }
+  }
+
+  async function handleDeleteSelected() {
+    if (!selectedIds.length) return;
+    if (
+      !confirm(
+        `Delete ${selectedIds.length} selected shipment(s) from MongoDB? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    const res = await apiFetch(
+      `/api/shipments?trackingIds=${encodeURIComponent(selectedIds.join(","))}`,
+      { method: "DELETE" }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      if (selectedShipment && selectedIds.includes(selectedShipment.trackingId)) {
+        setSelectedShipment(null);
+      }
+      setSelectedIds([]);
+      showToast(`Deleted ${data.deleted ?? selectedIds.length} selected shipment(s).`, "info");
+      await loadShipments();
+    } else {
+      showToast(data.error || "Could not delete selected shipments", "error");
+    }
+  }
+
+  function toggleSelectOne(trackingId) {
+    setSelectedIds((prev) =>
+      prev.includes(trackingId) ? prev.filter((id) => id !== trackingId) : [...prev, trackingId]
+    );
+  }
+
   async function openLogsModal() {
     setLogsModalOpen(true);
-    const res = await fetch("/api/logs", { cache: "no-store" });
+    const res = await apiFetch("/api/logs");
     if (res.ok) {
       const data = await res.json();
       setLogs(data.logs || []);
@@ -329,6 +441,24 @@ export default function HomePage() {
     URL.revokeObjectURL(url);
   }
 
+  const availableStates = useMemo(() => {
+    const set = new Set();
+    for (const s of shipments) {
+      const st = String(s.state || "").trim();
+      if (st) set.add(st);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [shipments]);
+
+  const availableFiles = useMemo(() => {
+    const set = new Set();
+    for (const s of shipments) {
+      const f = String(s.sourceFile || "").trim();
+      if (f) set.add(f);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [shipments]);
+
   const filteredShipments = useMemo(() => {
     const q = search.trim().toLowerCase();
     return shipments.filter((s) => {
@@ -350,6 +480,16 @@ export default function HomePage() {
           return false;
         }
       }
+      if (stateFilter !== "ALL") {
+        if (String(s.state || "").trim().toLowerCase() !== stateFilter.toLowerCase()) {
+          return false;
+        }
+      }
+      if (fileFilter !== "ALL") {
+        if (String(s.sourceFile || "").trim() !== fileFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         String(s.name || "").toLowerCase().includes(q) ||
@@ -361,7 +501,22 @@ export default function HomePage() {
         String(s.status || "").toLowerCase().includes(q)
       );
     });
-  }, [shipments, search, statusFilter, courierFilter]);
+  }, [shipments, search, statusFilter, courierFilter, stateFilter, fileFilter]);
+
+  const allFilteredSelected =
+    filteredShipments.length > 0 &&
+    filteredShipments.every((s) => selectedIds.includes(s.trackingId));
+
+  function toggleSelectAllFiltered() {
+    if (allFilteredSelected) {
+      const visibleSet = new Set(filteredShipments.map((s) => s.trackingId));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      const next = new Set(selectedIds);
+      for (const s of filteredShipments) next.add(s.trackingId);
+      setSelectedIds(Array.from(next));
+    }
+  }
 
   if (!authChecked) {
     return (
@@ -704,18 +859,80 @@ export default function HomePage() {
                 <option value="Delhivery">Delhivery</option>
                 <option value="Bigship">Bigship</option>
               </select>
+
+              <select
+                value={stateFilter}
+                onChange={(e) => setStateFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-white max-w-[160px]"
+              >
+                <option value="ALL">All States</option>
+                {availableStates.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+
+              {availableFiles.length > 0 && (
+                <select
+                  value={fileFilter}
+                  onChange={(e) => setFileFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-white max-w-[180px]"
+                >
+                  <option value="ALL">All Files</option>
+                  {availableFiles.map((f) => (
+                    <option key={f} value={f}>
+                      {f}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {(search || statusFilter !== "ALL" || courierFilter !== "ALL" || stateFilter !== "ALL" || fileFilter !== "ALL") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch("");
+                    setStatusFilter("ALL");
+                    setCourierFilter("ALL");
+                    setStateFilter("ALL");
+                    setFileFilter("ALL");
+                  }}
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs text-slate-500 font-medium">
                 Showing {filteredShipments.length} of {shipments.length}
               </span>
+              {selectedIds.length > 0 && (
+                <button
+                  onClick={handleDeleteSelected}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Selected ({selectedIds.length})
+                </button>
+              )}
               <button
                 onClick={exportCsv}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 Export CSV
+              </button>
+              <button
+                onClick={handleClearAll}
+                disabled={!shipments.length}
+                title="Delete all uploaded entries from MongoDB"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-xs font-semibold text-rose-700 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete All ({shipments.length})
               </button>
             </div>
           </div>
@@ -724,6 +941,15 @@ export default function HomePage() {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 px-3 w-10">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      title="Select all visible rows"
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-4">#</th>
                   <th className="py-3 px-4">Party / Invoice</th>
                   <th className="py-3 px-4">State</th>
@@ -739,25 +965,34 @@ export default function HomePage() {
               <tbody className="divide-y divide-slate-100 text-xs">
                 {loading && !shipments.length ? (
                   <tr>
-                    <td colSpan={10} className="py-12 text-center text-slate-500">
+                    <td colSpan={11} className="py-12 text-center text-slate-500">
                       Loading shipments from MongoDB...
                     </td>
                   </tr>
                 ) : !filteredShipments.length ? (
                   <tr>
-                    <td colSpan={10} className="py-12 text-center text-slate-500">
+                    <td colSpan={11} className="py-12 text-center text-slate-500">
                       No shipments found. Upload your Excel file above to get started.
                     </td>
                   </tr>
                 ) : (
                   filteredShipments.map((s) => {
                     const badgeCls = STATUS_BADGES[s.statusCategory] || STATUS_BADGES.PENDING;
+                    const isChecked = selectedIds.includes(s.trackingId);
                     return (
                       <tr
                         key={s.trackingId}
                         onClick={() => setSelectedShipment(s)}
-                        className="hover:bg-indigo-50/40 transition cursor-pointer"
+                        className={`hover:bg-indigo-50/40 transition cursor-pointer ${isChecked ? "bg-rose-50/40" : ""}`}
                       >
+                        <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectOne(s.trackingId)}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </td>
                         <td className="py-3 px-4 font-semibold text-slate-500">{s.sno}</td>
                         <td className="py-3 px-4 font-semibold text-slate-900 max-w-[230px]">
                           <div className="truncate" title={s.name}>

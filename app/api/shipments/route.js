@@ -61,11 +61,23 @@ export async function DELETE(request) {
   try {
     const { searchParams } = new URL(request.url);
     const trackingId = searchParams.get("trackingId");
+    const trackingIdsParam = searchParams.get("trackingIds");
     const clearAll = searchParams.get("all") === "true";
     const { shipments } = await getCollections();
 
     if (clearAll) {
       const res = await shipments.deleteMany({});
+      return jsonWithCors(request, { ok: true, deleted: res.deletedCount });
+    }
+    if (trackingIdsParam) {
+      const ids = trackingIdsParam
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      if (!ids.length) {
+        return jsonWithCors(request, { ok: false, error: "No trackingIds provided" }, { status: 400 });
+      }
+      const res = await shipments.deleteMany({ trackingId: { $in: ids } });
       return jsonWithCors(request, { ok: true, deleted: res.deletedCount });
     }
     if (!trackingId) {

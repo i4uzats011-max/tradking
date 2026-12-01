@@ -1,4 +1,4 @@
-import { extractBearerOrCookie } from "@/lib/auth.mjs";
+import { extractBearerOrCookie, signSessionToken } from "@/lib/auth.mjs";
 import { handleOptions, jsonWithCors } from "@/lib/cors.mjs";
 
 export async function OPTIONS(request) {
@@ -13,5 +13,6 @@ export async function GET(request) {
   return jsonWithCors(request, {
     authenticated: true,
     user: { username: session.sub },
+    token: signSessionToken(session.sub),
   });
 }
